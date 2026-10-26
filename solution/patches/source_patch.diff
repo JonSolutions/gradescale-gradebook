@@ -1,0 +1,131 @@
+diff --git a/backend/server.js b/backend/server.js
+index aafb61d..3710aa3 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -23,11 +23,17 @@ app.post('/api/students', (req, res) => {
+   if (!name) {
+     return res.status(400).json({ error: 'name is required' });
+   }
++  // A name only needs to be unique among students currently on the
++  // active roster -- an archived student's old name is fair game
++  // again, since they're no longer shown or graded.
++  if (store.isNameTakenByAnotherActiveStudent(name, null)) {
++    return res.status(409).json({ error: 'a student with that name is already on the roster' });
++  }
+   res.status(201).json(store.enrichStudent(store.createStudent(name)));
+ });
+ 
+ app.delete('/api/students/:id', (req, res) => {
+-  const id = req.params.id;
++  const id = Number(req.params.id);
+   const student = store.findStudent(id);
+   if (!student) {
+     return res.status(404).json({ error: `no student with id ${id}` });
+@@ -42,6 +48,13 @@ app.post('/api/students/:id/restore', (req, res) => {
+   if (!student) {
+     return res.status(404).json({ error: `no student with id ${id}` });
+   }
++  // Same uniqueness rule as adding a student -- but a restore must be
++  // compared against *other* active students, not the student's own
++  // current record, or bringing them back under the name they already
++  // have would wrongly be rejected as colliding with themselves.
++  if (store.isNameTakenByAnotherActiveStudent(student.name, student.id)) {
++    return res.status(409).json({ error: 'a student with that name is already on the roster' });
++  }
+   res.status(200).json(store.enrichStudent(store.restoreStudent(student)));
+ });
+ 
+diff --git a/backend/store.js b/backend/store.js
+index 8505801..888aa96 100644
+--- a/backend/store.js
++++ b/backend/store.js
+@@ -43,16 +43,18 @@ function enrichStudent(student) {
+   student.assignments.forEach((a) => {
+     if (!a.excused) {
+       totalScore += a.score * a.weight;
++      totalWeight += a.weight;
+     }
+-    totalWeight += a.weight;
+   });
+ 
+   let finalGrade = 0;
+   if (totalWeight > 0) {
+-    finalGrade = Math.floor((totalScore / totalWeight) * 100) / 100;
++    finalGrade = Math.round((totalScore / totalWeight) * 100) / 100;
+   }
+ 
+-  const status = finalGrade > 60 ? 'Passing' : 'Failing';
++  // A grade of exactly 60 meets the passing threshold, not just grades
++  // strictly above it.
++  const status = finalGrade >= 60 ? 'Passing' : 'Failing';
+ 
+   return { ...student, finalGrade, status };
+ }
+@@ -84,7 +86,6 @@ function archiveStudent(student) {
+  */
+ function restoreStudent(student) {
+   student.archived = false;
+-  student.assignments = [];
+   return student;
+ }
+ 
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index ca48461..3d49e78 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -24,6 +24,7 @@ body {
+   max-width: 800px;
+   margin: 0 auto;
+   padding: 20px;
++  padding-top: 80px;
+ }
+ 
+ .banner {
+diff --git a/frontend/src/App.js b/frontend/src/App.js
+index 4fe79e4..7bf871b 100644
+--- a/frontend/src/App.js
++++ b/frontend/src/App.js
+@@ -1,17 +1,25 @@
+-import React, { useCallback, useEffect, useState } from 'react';
++import React, { useCallback, useEffect, useRef, useState } from 'react';
+ import * as api from './api';
+ import './App.css';
+ 
+ function StudentCard({ student, onDelete, onWithdraw, onAddAssignment, onExcuse }) {
++  const isAddingRef = useRef(false);
++
+   async function handleAddAssignment(e) {
+     e.preventDefault();
+-    const fd = new FormData(e.target);
+-    await onAddAssignment(student.id, {
+-      title: fd.get('title'),
+-      score: fd.get('score'),
+-      weight: fd.get('weight')
+-    });
+-    e.target.reset();
++    if (isAddingRef.current) return;
++    isAddingRef.current = true;
++    try {
++      const fd = new FormData(e.target);
++      await onAddAssignment(student.id, {
++        title: fd.get('title'),
++        score: fd.get('score'),
++        weight: fd.get('weight')
++      });
++      e.target.reset();
++    } finally {
++      isAddingRef.current = false;
++    }
+   }
+ 
+   return (
+@@ -137,6 +145,9 @@ export default function App() {
+     setError('');
+     try {
+       await api.updateEnrollment(id, 'Withdrawn');
++      // The enrollment label shown for this student depends on this
++      // change, so the roster is refreshed after it.
++      await fetchStudents();
+     } catch (err) {
+       setError(err.message);
+     }
